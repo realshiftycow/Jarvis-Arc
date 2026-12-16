@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# ESP-IDF build & local secrets
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/main/generated/
+firmware/secrets/*.json
+firmware/secrets/*.pem
+!firmware/secrets/provisioning.example.json
+.cache/
+
+# Skydive extracted binaries & local logs/secrets
+binaries/
+skydive-research/binaries/
+*.zip
+*.asar
+*.jsonl
+.env
+.env.*

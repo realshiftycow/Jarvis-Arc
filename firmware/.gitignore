@@ -1,0 +1,11 @@
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+main/generated/
+secrets/*
+!secrets/provisioning.example.json
+__pycache__/
+.pytest_cache/
+*.pyc
+tests/build/
