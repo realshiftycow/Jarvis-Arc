@@ -3,6 +3,12 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .venv/
+*.egg-info/
+
+# Hyprland native C daemon build outputs
+hypr-cua-mcp/native/hypr-input
+hypr-cua-mcp/native/*-client.h
+hypr-cua-mcp/native/*-protocol.c
 
 # ESP-IDF build & local secrets
 firmware/build/

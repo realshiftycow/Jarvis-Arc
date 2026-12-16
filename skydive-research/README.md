@@ -268,17 +268,22 @@ Tested via a US exit proxy (`http://<proxy>:1080` for HTTPS signaling and `socks
     ├── fetch_skydive.py       # Fetch latest appcast and range-extract binaries from OpenAI's zip
     ├── inspect_binary.py      # Mach-O section, cstring, xref, URLRequest, and Swift small-string analyzer
     ├── inspect_asar.py        # Search ChatGPT.app's app.asar for Skydive host integration code
-    ├── probe_webrtc.py        # Live WebRTC + SkydiveEvents/1 probe via HTTP/SOCKS5 proxy
-    ├── skydive_hypr.py        # Reference Hyprland voice-control POC (requires external Wayland input helper)
+    ├── probe_webrtc.py        # Live WebRTC + SkydiveEvents/1 probe (direct or via HTTP/SOCKS5 proxy)
+    ├── skydive_hypr.py        # Live Hyprland voice-control POC (uses bundled ../hypr-cua-mcp)
     └── toast_overlay.py       # Click-through GTK3 Wayland layer-shell status pill
 ```
 
 ### Usage Examples
 
 ```bash
-# Run a live closed-loop WebRTC + H.264 vision + action probe via a US HTTP/SOCKS5 proxy
+# Build the bundled Wayland input daemon once, then run the Hyprland voice POC
+make -C ../hypr-cua-mcp/native
 export SKYDIVE_TOKEN="<chatgpt-oauth-access-token>"
 export SKYDIVE_ACCOUNT_ID="<chatgpt-account-id>"
+uv run scripts/skydive_hypr.py --no-proxy --fps 15
+# (Or omit --no-proxy and pass --proxy-host / --proxy-port to route through an HTTP + SOCKS5 UDP proxy)
+
+# Run a live closed-loop WebRTC + H.264 vision + action probe via a US HTTP/SOCKS5 proxy
 uv run scripts/probe_webrtc.py --proxy-host 127.0.0.1 --proxy-port 1080 --platform windows \
   --prompt "Click the red button on screen, then type the 4-digit code shown inside it." \
   --auto-ack --duration 12

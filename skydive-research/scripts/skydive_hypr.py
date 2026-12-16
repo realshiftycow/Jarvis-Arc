@@ -3,12 +3,13 @@
 # requires-python = ">=3.11"
 # dependencies = ["aiortc", "pillow", "numpy"]
 # ///
-"""Reference voice-controlled Hyprland POC using OpenAI Skydive via a SOCKS5/HTTP proxy.
+"""Voice-controlled Hyprland POC using OpenAI Skydive.
 
 Captures the live Hyprland desktop via `wf-recorder`, streams microphone audio via
-`parec` (48 kHz stereo Opus), routes all OpenAI signaling and WebRTC UDP traffic
-strictly through the configured proxy (HTTP CONNECT + SOCKS5 UDP ASSOCIATE), and
-executes incoming Skydive commands via an external Wayland input helper (`hypr_cua`).
+`parec` (48 kHz stereo Opus), optionally routes signaling and WebRTC UDP traffic
+through an HTTP CONNECT + SOCKS5 UDP ASSOCIATE proxy (or direct with `--no-proxy`),
+and executes incoming Skydive commands via the bundled `hypr-cua-mcp` Wayland
+input daemon (`native/hypr-input`).
 """
 
 from __future__ import annotations
@@ -44,8 +45,13 @@ from aiortc.rtcrtpsender import RTCRtpSender
 from aiortc.rtp import RTCP_PSFB_FIR, RTCP_PSFB_PLI, RtcpPsfbPacket, RtcpRrPacket, RtcpSrPacket, is_rtcp
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-HYPR_CUA_SRC = Path(os.environ["HYPR_CUA_SRC"]) if os.environ.get("HYPR_CUA_SRC") else None
-for p in (SCRIPT_DIR, *( [HYPR_CUA_SRC] if HYPR_CUA_SRC else [] )):
+DEFAULT_HYPR_CUA_SRC = SCRIPT_DIR.parents[1] / "hypr-cua-mcp" / "src"
+HYPR_CUA_SRC = (
+    Path(os.environ["HYPR_CUA_SRC"])
+    if os.environ.get("HYPR_CUA_SRC")
+    else (DEFAULT_HYPR_CUA_SRC if DEFAULT_HYPR_CUA_SRC.is_dir() else None)
+)
+for p in (SCRIPT_DIR, *([HYPR_CUA_SRC] if HYPR_CUA_SRC else [])):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
@@ -58,7 +64,7 @@ from probe_webrtc import (  # noqa: E402
     DEFAULT_PROXY_HOST,
     DEFAULT_PROXY_PORT,
     REALTIME_SD_URL,
-    curl_via_proxy,
+    curl_request,
     fetch_credentials,
     fetch_primary_dot_id,
     install_clean_h264_patch,
@@ -188,7 +194,7 @@ class WfRecorderVideoTrack(VideoStreamTrack):
 
     kind = "video"
 
-    def __init__(self, width: int, height: int, fps: int, env: dict[str, str]) -> None:
+    def __init__(self, width: int, height: int, fps: int, env: dict[str, str], output: str | None = None) -> None:
         super().__init__()
         self.width = width
         self.height = height
@@ -200,9 +206,10 @@ class WfRecorderVideoTrack(VideoStreamTrack):
         self._t0: float | None = None
         self.frames_sent = 0
 
-        cmd = [
-            "wf-recorder",
-            "-y",
+        cmd = ["wf-recorder", "-y"]
+        if output:
+            cmd += ["-o", output]
+        cmd += [
             "-m", "rawvideo",
             "-c", "rawvideo",
             "-x", "yuv420p",
@@ -269,6 +276,7 @@ class WfRecorderNvencTrack(VideoStreamTrack):
         bitrate: int,
         keyint: int,
         env: dict[str, str],
+        output: str | None = None,
     ) -> None:
         super().__init__()
         self.width = width
@@ -281,9 +289,10 @@ class WfRecorderNvencTrack(VideoStreamTrack):
         self.frames_sent = 0
 
         level = "4.0" if width * height > 1280 * 720 else "3.1"
-        cmd = [
-            "wf-recorder",
-            "-y",
+        cmd = ["wf-recorder", "-y"]
+        if output:
+            cmd += ["-o", output]
+        cmd += [
             "-m", "h264",
             "-c", "h264_nvenc",
             "-x", "yuv420p",
@@ -758,13 +767,14 @@ def _format_command_label(cmd: dict[str, Any], held_keys: list[str], held_button
 class ToastClient:
     """Drives the always-on Wayland layer-shell status toast via stdin JSON lines."""
 
-    def __init__(self, ipc: HyprlandIPC, enabled: bool = True) -> None:
+    def __init__(self, ipc: HyprlandIPC, enabled: bool = True, connecting_label: str = "Connecting...") -> None:
         self._ipc = ipc
         self._enabled = enabled
+        self._connecting_label = connecting_label
         self._proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
         self._state = "connecting"
-        self._last_action = "Connecting via proxy..."
+        self._last_action = connecting_label
         self._guardian_active = False
         self._noise_floor = 0.005
         self._speech_frames = 0
@@ -792,7 +802,7 @@ class ToastClient:
         if not self._atexit_registered:
             atexit.register(self.close)
             self._atexit_registered = True
-        self.set_state("connecting", action="Connecting via proxy...")
+        self.set_state("connecting", action=self._connecting_label)
 
     def _send_locked(
         self,
@@ -909,12 +919,16 @@ class HyprDispatcher:
         ipc: HyprlandIPC,
         input_client: InputClient,
         coord_space: CoordSpace,
+        desktop_coord_space: CoordSpace | None = None,
         toast: ToastClient | None = None,
+        tools_enabled: bool = False,
     ) -> None:
         self.ipc = ipc
         self.input = input_client
         self.cs = coord_space
+        self.desktop_cs = desktop_coord_space or coord_space
         self.toast = toast
+        self.tools_enabled = tools_enabled
         self._held_keys: list[str] = []
         self._held_buttons: list[str] = []
         self.cmds_ok = 0
@@ -945,7 +959,9 @@ class HyprDispatcher:
             cx, cy = self._current_canonical_cursor()
             nx = self._resolve_axis(cmd.get("x"), cx, self.cs.width)
             ny = self._resolve_axis(cmd.get("y"), cy, self.cs.height)
-            self.input.move(nx, ny, self.cs)
+            lx, ly = self.cs.canonical_to_logical(nx, ny)
+            dx, dy = self.desktop_cs.logical_to_canonical(lx, ly)
+            self.input.move(dx, dy, self.desktop_cs)
 
         elif ctype == "computer.click":
             btn = _normalize_button(cmd.get("button", "left"))
@@ -954,20 +970,20 @@ class HyprDispatcher:
 
         elif ctype == "computer.drag":
             btn = _normalize_button(cmd.get("button", "left"))
-            self.input.mouse_down(self.cs, button=btn)
+            self.input.mouse_down(self.desktop_cs, button=btn)
 
         elif ctype == "computer.scroll":
             # Skydive uses dy < 0 for scroll down; hypr-input uses scroll_y > 0 for down.
             dy = float(cmd.get("dy", 0))
             dx = float(cmd.get("dx", 0))
             if dy != 0 or dx != 0:
-                self.input.scroll(self.cs, scroll_y=-dy, scroll_x=-dx)
+                self.input.scroll(self.desktop_cs, scroll_y=-dy, scroll_x=-dx)
 
         elif ctype == "computer.hold":
             if "key" in cmd:
                 self.input.key_down(str(cmd["key"]))
             elif "button" in cmd:
-                self.input.mouse_down(self.cs, button=str(cmd["button"]))
+                self.input.mouse_down(self.desktop_cs, button=str(cmd["button"]))
 
         elif ctype == "computer.press":
             target = cmd.get("key") if "key" in cmd else cmd.get("character")
@@ -1078,6 +1094,17 @@ class HyprDispatcher:
     async def handle_tool_call(self, ev: dict[str, Any], send_dc) -> None:
         call_id = ev.get("call_id")
         name = str(ev.get("name", ""))
+        if not self.tools_enabled:
+            log.warning("Rejected unexpected tool.call %r (--tools is disabled)", name)
+            self.cmds_err += 1
+            send_dc({
+                "type": "tool.result.submit",
+                "event_id": str(uuid.uuid4()),
+                "call_id": call_id,
+                "status": "failed",
+                "output": json.dumps({"ok": False, "error": "Tools are disabled (restart with --tools to enable)"}),
+            })
+            return
         args = ev.get("arguments") or {}
         if isinstance(args, str):
             try:
@@ -1202,187 +1229,261 @@ class HyprDispatcher:
             self.toast.set_state("thinking", cmds=self.cmds_ok, reset_timer=True)
 
 
+def _select_capture_monitor(
+    monitors: list[dict[str, Any]], output_name: str | None
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    active = [m for m in monitors if not m.get("disabled", False)]
+    if not active:
+        raise RuntimeError("No active Hyprland monitors found")
+    if output_name:
+        for mon in active:
+            if mon.get("name") == output_name:
+                return active, mon
+        available = ", ".join(str(m.get("name")) for m in active)
+        raise RuntimeError(f"Unknown Hyprland output {output_name!r}; available outputs: {available}")
+    for mon in active:
+        if mon.get("focused"):
+            return active, mon
+    return active, active[0]
+
+
 async def run(args: argparse.Namespace) -> None:
-    install_socks5_ice_patch(args.proxy_host, args.proxy_port)
+    token, acct_id = fetch_credentials(args)
+
+    if args.no_proxy:
+        proxy_url = None
+    else:
+        install_socks5_ice_patch(args.proxy_host, args.proxy_port)
+        proxy_url = f"http://{args.proxy_host}:{args.proxy_port}"
     install_clean_h264_patch(bitrate=args.bitrate, keyint=max(10, args.fps * 2), fps=args.fps)
-    proxy_url = f"http://{args.proxy_host}:{args.proxy_port}"
 
     ipc = HyprlandIPC()
     mons = ipc.monitors()
-    cs = CoordSpace.from_monitors(mons, max_dim=args.max_dim)
+    active_mons, selected_mon = _select_capture_monitor(mons, args.output)
+    output_name = str(selected_mon["name"])
+    desktop_cs = CoordSpace.from_monitors(active_mons, max_dim=0)
+    cs = CoordSpace.from_monitors([selected_mon], max_dim=args.max_dim)
     # Ensure even dimensions for H.264 yuv420p
     vid_w = cs.width - (cs.width % 2)
     vid_h = cs.height - (cs.height % 2)
     log.info(
-        "Hyprland discovered: logical=%.0fx%.0f -> video=%dx%d @ %d fps",
-        cs.logical_width, cs.logical_height, vid_w, vid_h, args.fps,
+        "Hyprland discovered: output=%s logical=%.0fx%.0f -> video=%dx%d @ %d fps (%d active monitor%s)",
+        output_name, cs.logical_width, cs.logical_height, vid_w, vid_h, args.fps,
+        len(active_mons), "" if len(active_mons) == 1 else "s",
     )
 
     input_client = InputClient(ipc)
-    input_client.ping()
+    try:
+        input_client.ping()
+    except InputError as exc:
+        if not input_client.binary_path.exists():
+            raise RuntimeError(
+                f"hypr-input binary not found at {input_client.binary_path}. "
+                f"Build it first with: make -C {input_client.binary_path.parent}"
+            ) from exc
+        raise
     log.info("hypr-input daemon READY")
 
     all_binds = ipc.query_json("j/binds")
     bind_suspender = HyprBindSuspender(ipc, all_binds)
     wm_shortcuts_line = format_wm_shortcuts(bind_suspender.kept)
-    toast = ToastClient(ipc, enabled=not args.no_toast)
-    toast.start()
-
-    token, acct_id = fetch_credentials(args)
-    dot_id = args.dot_id
-    if args.use_primary_dot and not dot_id:
-        dot_id = await asyncio.to_thread(fetch_primary_dot_id, token, acct_id, proxy_url)
-        log.info("Primary dot_id: %s", dot_id)
-
-    pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
-
-    audio_tx = pc.addTransceiver("audio", direction="sendrecv")
-    opus_codecs = [c for c in RTCRtpSender.getCapabilities("audio").codecs if c.mimeType.lower() == "audio/opus"]
-    if opus_codecs:
-        audio_tx.setCodecPreferences(opus_codecs)
-
-    video_tx = pc.addTransceiver("video", direction="sendonly")
-    h264_codecs = [c for c in RTCRtpSender.getCapabilities("video").codecs if c.mimeType.lower() == "video/h264"]
-    if h264_codecs:
-        video_tx.setCodecPreferences(h264_codecs)
-
-    dc = pc.createDataChannel("", negotiated=True, id=0, ordered=True)
-
-    session_created_ev = asyncio.Event()
-    stop_ev = asyncio.Event()
-    cmd_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        loop.add_signal_handler(sig, stop_ev.set)
-
-    def send_dc(obj: dict[str, Any]) -> None:
-        if dc.readyState != "open":
-            return
-        dc.send(json.dumps(obj))
-
-    @dc.on("open")
-    def on_open() -> None:
-        log.info("DataChannel OPEN")
-
-    @dc.on("close")
-    def on_close() -> None:
-        log.info("DataChannel CLOSED")
-        stop_ev.set()
-
-    @dc.on("message")
-    def on_message(msg: str | bytes) -> None:
-        text = msg.decode("utf-8", errors="replace") if isinstance(msg, bytes) else msg
-        try:
-            ev = json.loads(text)
-        except json.JSONDecodeError:
-            log.warning("Non-JSON DC message: %s", text[:300])
-            return
-        ev_type = ev.get("type")
-        if ev_type == "session.created":
-            sess = ev.get("session", {})
-            log.info("session.created (id=%s tools=%s)", sess.get("id"), sess.get("tools"))
-            session_created_ev.set()
-        elif ev_type in ("computer.commands", "tool.call"):
-            cmd_queue.put_nowait(ev)
-        elif ev_type == "computer.safety.started":
-            log.info("EVENT [%s]: %s", ev_type, json.dumps(ev)[:400])
-            toast.on_guardian(True)
-        elif ev_type == "computer.safety.finished":
-            log.info("EVENT [%s]: %s", ev_type, json.dumps(ev)[:400])
-            toast.on_guardian(False, outcome=str(ev.get("outcome") or "done"))
-        elif ev_type == "computer.inspect.started":
-            log.info("EVENT [%s]: %s", ev_type, json.dumps(ev)[:400])
-            toast.set_state("acting", action="Inspecting UI...")
-        elif ev_type == "error":
-            log.error("SERVER ERROR: %s", json.dumps(ev))
-            toast.set_state("stopped", action=f"Error: {ev.get('error', {}).get('code', 'server')}")
-        elif ev_type == "session.closed":
-            log.info("session.closed: %s", json.dumps(ev))
-            toast.set_state("stopped", action=f"Closed ({ev.get('reason', 'server')})")
-            stop_ev.set()
-        else:
-            log.info("EVENT [%s]: %s", ev_type, json.dumps(ev)[:400])
-
-    offer = await pc.createOffer()
-    await pc.setLocalDescription(offer)
-
-    context_lines = [
-        f"Screen: {vid_w}x{vid_h}. Coordinates are pixels in the image.",
-        "Cursor motion",
-        "The Cursor speed preset at session start is fast. Fast moves immediately.",
-        "OS: Linux (Hyprland / Wayland). Use standard Ctrl shortcuts (Ctrl+C, Ctrl+V, Ctrl+W, Ctrl+T, Ctrl+L).",
-    ]
-    if not args.no_toast:
-        context_lines.append("Ignore the small status overlay pill centered at the top edge of the screen.")
-    if wm_shortcuts_line:
-        context_lines.append(wm_shortcuts_line)
-    if args.tools:
-        context_lines.append(
-            "Use the list_windows, focus_window, hyprctl, and clipboard tools for fast window/workspace switching, launching apps, and clipboard I/O instead of guessing workspace hotkeys."
-        )
-
-    session_obj: dict[str, Any] = {
-        "type": "skydive",
-        "context": "\n".join(context_lines),
-        "computer": {
-            "platform": "windows",
-            "reasoning_effort": args.reasoning_effort,
-            "timing": {
-                "sleep_mode": "relative",
-                "client_monotonic": True,
-                "client_action_freshness": True,
-            },
-            "keyboard": {
-                "keys": DEFAULT_KEYS,
-                "symbolic_hotkeys": [],
-            },
-            "previews": ["label_text"],
-            "command_extensions": ["confirm", "hangup"],
-        },
-        "tools": HYPR_SESSION_TOOLS if args.tools else [],
-    }
-    if dot_id:
-        session_obj["dot_id"] = dot_id
-
-    body = json.dumps({
-        "session": session_obj,
-        "transport": {
-            "type": "webrtc",
-            "dcid": 0,
-            "sdp": pc.localDescription.sdp,
-        },
-    })
-
-    t0 = time.monotonic()
-    status, _, resp_body = await asyncio.to_thread(
-        curl_via_proxy,
-        "POST",
-        REALTIME_SD_URL,
-        {
-            "Authorization": f"Bearer {token}",
-            "ChatGPT-Account-ID": acct_id,
-            "OAI-Client-Version": CLIENT_VERSION,
-            "User-Agent": "Skydive/1.0 (macOS) SkydiveEvents/1",
-            "Content-Type": "application/json",
-        },
-        proxy_url,
-        body,
+    toast = ToastClient(
+        ipc,
+        enabled=not args.no_toast,
+        connecting_label="Connecting..." if args.no_proxy else "Connecting via proxy...",
     )
-    log.info("POST /realtime/sd -> %s (%.0f ms)", status, (time.monotonic() - t0) * 1000)
-    resp = json.loads(resp_body)
-    if "transport" not in resp:
-        log.error("Signaling error: %s", json.dumps(resp, indent=2))
-        toast.close()
-        input_client.close()
-        await pc.close()
-        return
-
-    await pc.setRemoteDescription(RTCSessionDescription(sdp=resp["transport"]["sdp"], type="answer"))
-
+    pc: RTCPeerConnection | None = None
     video_track: WfRecorderVideoTrack | WfRecorderNvencTrack | None = None
     mic_track: PipeWireMicTrack | None = None
-    dispatcher = HyprDispatcher(ipc, input_client, cs, toast=toast)
+    worker_task: asyncio.Task[None] | None = None
+    stats_task: asyncio.Task[None] | None = None
+    stop_ev = asyncio.Event()
+
+    async def _cleanup() -> None:
+        stop_ev.set()
+        for t in (worker_task, stats_task):
+            if t is not None:
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+        if video_track is not None:
+            video_track.close()
+        if mic_track is not None:
+            mic_track.close()
+        input_client._safe_release_all()
+        input_client.close()
+        bind_suspender.restore()
+        toast.close()
+        if pc is not None:
+            await pc.close()
+
+    try:
+        toast.start()
+
+        dot_id = args.dot_id
+        if args.use_primary_dot and not dot_id:
+            dot_id = await asyncio.to_thread(fetch_primary_dot_id, token, acct_id, proxy_url)
+            log.info("Primary dot_id: %s", dot_id)
+
+        pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+
+        audio_tx = pc.addTransceiver("audio", direction="sendrecv")
+        opus_codecs = [c for c in RTCRtpSender.getCapabilities("audio").codecs if c.mimeType.lower() == "audio/opus"]
+        if opus_codecs:
+            audio_tx.setCodecPreferences(opus_codecs)
+
+        video_tx = pc.addTransceiver("video", direction="sendonly")
+        h264_codecs = [c for c in RTCRtpSender.getCapabilities("video").codecs if c.mimeType.lower() == "video/h264"]
+        if h264_codecs:
+            video_tx.setCodecPreferences(h264_codecs)
+
+        dc = pc.createDataChannel("", negotiated=True, id=0, ordered=True)
+
+        session_created_ev = asyncio.Event()
+        cmd_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            loop.add_signal_handler(sig, stop_ev.set)
+
+        def send_dc(obj: dict[str, Any]) -> None:
+            if dc.readyState != "open":
+                return
+            dc.send(json.dumps(obj))
+
+        @dc.on("open")
+        def on_open() -> None:
+            log.info("DataChannel OPEN")
+
+        @dc.on("close")
+        def on_close() -> None:
+            log.info("DataChannel CLOSED")
+            stop_ev.set()
+
+        @dc.on("message")
+        def on_message(msg: str | bytes) -> None:
+            text = msg.decode("utf-8", errors="replace") if isinstance(msg, bytes) else msg
+            try:
+                ev = json.loads(text)
+            except json.JSONDecodeError:
+                log.warning("Non-JSON DC message: %s", text[:300])
+                return
+            ev_type = ev.get("type")
+            if ev_type == "session.created":
+                sess = ev.get("session", {})
+                log.info("session.created (id=%s tools=%s)", sess.get("id"), sess.get("tools"))
+                session_created_ev.set()
+            elif ev_type in ("computer.commands", "tool.call"):
+                cmd_queue.put_nowait(ev)
+            elif ev_type == "computer.safety.started":
+                log.info("EVENT [%s]: %s", ev_type, json.dumps(ev)[:400])
+                toast.on_guardian(True)
+            elif ev_type == "computer.safety.finished":
+                log.info("EVENT [%s]: %s", ev_type, json.dumps(ev)[:400])
+                toast.on_guardian(False, outcome=str(ev.get("outcome") or "done"))
+            elif ev_type == "computer.inspect.started":
+                log.info("EVENT [%s]: %s", ev_type, json.dumps(ev)[:400])
+                toast.set_state("acting", action="Inspecting UI...")
+            elif ev_type == "error":
+                log.error("SERVER ERROR: %s", json.dumps(ev))
+                toast.set_state("stopped", action=f"Error: {ev.get('error', {}).get('code', 'server')}")
+            elif ev_type == "session.closed":
+                log.info("session.closed: %s", json.dumps(ev))
+                toast.set_state("stopped", action=f"Closed ({ev.get('reason', 'server')})")
+                stop_ev.set()
+            else:
+                log.info("EVENT [%s]: %s", ev_type, json.dumps(ev)[:400])
+
+        offer = await pc.createOffer()
+        await pc.setLocalDescription(offer)
+
+        context_lines = [
+            f"Screen: {vid_w}x{vid_h}. Coordinates are pixels in the image.",
+            "Cursor motion",
+            "The Cursor speed preset at session start is fast. Fast moves immediately.",
+            "OS: Linux (Hyprland / Wayland). Use standard Ctrl shortcuts (Ctrl+C, Ctrl+V, Ctrl+W, Ctrl+T, Ctrl+L).",
+        ]
+        if not args.no_toast:
+            context_lines.append("Ignore the small status overlay pill centered at the top edge of the screen.")
+        if wm_shortcuts_line:
+            context_lines.append(wm_shortcuts_line)
+        if args.tools:
+            context_lines.append(
+                "Use the list_windows, focus_window, hyprctl, and clipboard tools for fast window/workspace switching, launching apps, and clipboard I/O instead of guessing workspace hotkeys."
+            )
+
+        session_obj: dict[str, Any] = {
+            "type": "skydive",
+            "context": "\n".join(context_lines),
+            "computer": {
+                "platform": "windows",
+                "reasoning_effort": args.reasoning_effort,
+                "timing": {
+                    "sleep_mode": "relative",
+                    "client_monotonic": True,
+                    "client_action_freshness": True,
+                },
+                "keyboard": {
+                    "keys": DEFAULT_KEYS,
+                    "symbolic_hotkeys": [],
+                },
+                "previews": ["label_text"],
+                "command_extensions": ["confirm", "hangup"],
+            },
+            "tools": HYPR_SESSION_TOOLS if args.tools else [],
+        }
+        if dot_id:
+            session_obj["dot_id"] = dot_id
+
+        body = json.dumps({
+            "session": session_obj,
+            "transport": {
+                "type": "webrtc",
+                "dcid": 0,
+                "sdp": pc.localDescription.sdp,
+            },
+        })
+
+        t0 = time.monotonic()
+        status, _, resp_body = await asyncio.to_thread(
+            curl_request,
+            "POST",
+            REALTIME_SD_URL,
+            {
+                "Authorization": f"Bearer {token}",
+                "ChatGPT-Account-ID": acct_id,
+                "OAI-Client-Version": CLIENT_VERSION,
+                "User-Agent": "Skydive/1.0 (macOS) SkydiveEvents/1",
+                "Content-Type": "application/json",
+            },
+            proxy_url,
+            body,
+        )
+        log.info("POST /realtime/sd -> %s (%.0f ms)", status, (time.monotonic() - t0) * 1000)
+        try:
+            resp = json.loads(resp_body)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Non-JSON signaling response ({status}): {resp_body[:300]}") from exc
+        if "transport" not in resp:
+            log.error("Signaling error: %s", json.dumps(resp, indent=2))
+            await _cleanup()
+            return
+
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=resp["transport"]["sdp"], type="answer"))
+    except BaseException:
+        await _cleanup()
+        raise
+
+    dispatcher = HyprDispatcher(
+        ipc,
+        input_client,
+        cs,
+        desktop_coord_space=desktop_cs,
+        toast=toast,
+        tools_enabled=args.tools,
+    )
 
     async def dispatch_worker() -> None:
         while not stop_ev.is_set():
@@ -1566,8 +1667,6 @@ async def run(args: argparse.Namespace) -> None:
         dtls._send_rtp = _paced_send_rtp  # type: ignore[method-assign]
         return rate_bps
 
-    stats_task: asyncio.Task[None] | None = None
-
     try:
         if not args.keep_binds:
             bind_suspender.suspend()
@@ -1584,9 +1683,13 @@ async def run(args: argparse.Namespace) -> None:
         pace_bps = _attach_video_pacer(video_tx.sender, args.bitrate, args.pace_mult)
         keyint = max(10, args.fps) if args.nvenc else max(10, args.fps * 2)
         if args.nvenc:
-            video_track = WfRecorderNvencTrack(vid_w, vid_h, args.fps, args.bitrate, keyint, ipc.session.env())
+            video_track = WfRecorderNvencTrack(
+                vid_w, vid_h, args.fps, args.bitrate, keyint, ipc.session.env(), output=output_name
+            )
         else:
-            video_track = WfRecorderVideoTrack(vid_w, vid_h, args.fps, ipc.session.env())
+            video_track = WfRecorderVideoTrack(
+                vid_w, vid_h, args.fps, ipc.session.env(), output=output_name
+            )
         video_tx.sender.replaceTrack(video_track)
 
         if not args.no_mic:
@@ -1597,15 +1700,16 @@ async def run(args: argparse.Namespace) -> None:
         toast.set_state("listening", action="Ready - speak anytime" if mic_track else "Ready (no-mic)")
 
         pace_s = f" pace={pace_bps / 1_000_000:.1f}Mbps" if pace_bps > 0 else " pace=off"
+        route_s = "direct" if args.no_proxy else f"via proxy ({args.proxy_host}:{args.proxy_port})"
         log.info(
-            "LIVE! Streaming %dx%d@%dfps (%s %.1fMbps g=%d%s) + %s via proxy (%s:%d). Speak anytime (Ctrl+C to stop).",
-            vid_w, vid_h, args.fps,
+            "LIVE! Streaming %s %dx%d@%dfps (%s %.1fMbps g=%d%s) + %s %s. Speak anytime (Ctrl+C to stop).",
+            output_name, vid_w, vid_h, args.fps,
             "nvenc" if args.nvenc else "x264",
             args.bitrate / 1_000_000,
             keyint,
             pace_s,
             "mic (48kHz Opus)" if mic_track else "no-mic",
-            args.proxy_host, args.proxy_port,
+            route_s,
         )
 
         if args.prompt:
@@ -1623,23 +1727,7 @@ async def run(args: argparse.Namespace) -> None:
 
         await stop_ev.wait()
     finally:
-        stop_ev.set()
-        for t in (worker_task, stats_task):
-            if t is not None:
-                t.cancel()
-                try:
-                    await t
-                except asyncio.CancelledError:
-                    pass
-        if video_track is not None:
-            video_track.close()
-        if mic_track is not None:
-            mic_track.close()
-        input_client._safe_release_all()
-        input_client.close()
-        bind_suspender.restore()
-        toast.close()
-        await pc.close()
+        await _cleanup()
         log.info(
             "Stopped cleanly (video_frames=%d, mic_frames=%d).",
             video_track.frames_sent if video_track else 0,
@@ -1648,14 +1736,16 @@ async def run(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Live voice-controlled Hyprland POC via Skydive + SOCKS5/HTTP proxy.")
+    parser = argparse.ArgumentParser(description="Live voice-controlled Hyprland POC via OpenAI Skydive.")
     parser.add_argument("--proxy-host", default=DEFAULT_PROXY_HOST)
     parser.add_argument("--proxy-port", type=int, default=DEFAULT_PROXY_PORT)
+    parser.add_argument("--no-proxy", action="store_true", help="Connect directly without an HTTP/SOCKS5 proxy")
     parser.add_argument("--token", help="ChatGPT OAuth access token (or SKYDIVE_TOKEN env)")
     parser.add_argument("--account-id", help="ChatGPT-Account-ID (or SKYDIVE_ACCOUNT_ID env)")
     parser.add_argument("--dot-id", default=None)
     parser.add_argument("--use-primary-dot", action="store_true")
     parser.add_argument("--reasoning-effort", default="high", choices=["xlow", "low", "medium", "high", "xhigh", "2xhigh", "3xhigh"])
+    parser.add_argument("--output", default=None, help="Hyprland monitor/output name to capture (default: focused monitor)")
     parser.add_argument("--max-dim", type=int, default=1920)
     parser.add_argument("--fps", type=int, default=10)
     parser.add_argument("--bitrate", type=int, default=4_000_000)

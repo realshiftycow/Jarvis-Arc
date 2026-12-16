@@ -3,11 +3,10 @@
 # requires-python = ">=3.11"
 # dependencies = ["aiortc", "pillow", "numpy"]
 # ///
-"""Live Skydive WebRTC + SkydiveEvents/1 probe routed through a SOCKS5/HTTP proxy.
+"""Live Skydive WebRTC + SkydiveEvents/1 probe (direct or via HTTP/SOCKS5 proxy).
 
-All OpenAI HTTP signaling and WebRTC UDP traffic goes through the configured
-HTTP + SOCKS5 proxy (HTTP CONNECT for signaling, SOCKS5 UDP ASSOCIATE for
-ICE/DTLS/SCTP/RTP), so non-US hosts can route strictly via a US exit node.
+Supports direct connections (`--no-proxy`) or routing OpenAI HTTP signaling and
+WebRTC UDP traffic through an HTTP CONNECT + SOCKS5 UDP ASSOCIATE proxy.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ import os
 import socket
 import struct
 import subprocess
+import tempfile
 import time
 import uuid
 from typing import Any
@@ -191,16 +191,20 @@ async def _socks5_get_component_candidates(
     return [protocol.local_candidate]
 
 
+def configure_ice_consent() -> None:
+    # Server UDP relays intermittently drop client forwarding state; fast client
+    # STUN consent checks rebuild the mapping from the ICE ufrag within ~0.5 s.
+    aioice_ice.CONSENT_INTERVAL = 0.5
+    aioice_ice.CONSENT_FAILURES = 60
+
+
 def install_socks5_ice_patch(proxy_host: str, proxy_port: int) -> None:
     global _ACTIVE_PROXY_HOST, _ACTIVE_PROXY_PORT
     _ACTIVE_PROXY_HOST = proxy_host
     _ACTIVE_PROXY_PORT = proxy_port
     aioice_ice.Connection.get_component_candidates = _socks5_get_component_candidates  # type: ignore[method-assign]
     aioice_ice.get_host_addresses = lambda use_ipv4=True, use_ipv6=True: [proxy_host]
-    # Server UDP relays intermittently drop client forwarding state; fast client
-    # STUN consent checks rebuild the mapping from the ICE ufrag within ~0.5 s.
-    aioice_ice.CONSENT_INTERVAL = 0.5
-    aioice_ice.CONSENT_FAILURES = 60
+    configure_ice_consent()
 
 
 def install_clean_h264_patch(bitrate: int = 1_200_000, keyint: int = 10, fps: int = 30) -> None:
@@ -349,15 +353,39 @@ def fetch_credentials(args: argparse.Namespace) -> tuple[str, str]:
     raise RuntimeError("Provide --token and --account-id (or set SKYDIVE_TOKEN and SKYDIVE_ACCOUNT_ID)")
 
 
-def curl_via_proxy(
-    method: str, url: str, headers: dict[str, str], proxy_url: str, body: str | None = None
+def curl_request(
+    method: str, url: str, headers: dict[str, str], proxy_url: str | None, body: str | None = None
 ) -> tuple[str, dict[str, str], str]:
-    cmd = ["curl", "-sS", "-i", "--max-time", "25", "--proxy", proxy_url, "-X", method, url]
+    cmd = ["curl", "-sS", "-i", "--max-time", "25"]
+    if proxy_url:
+        cmd += ["--proxy", proxy_url]
+    else:
+        cmd += ["--noproxy", "*"]
+    cmd += ["-X", method, url]
+    header_lines: list[str] = []
     for k, v in headers.items():
-        cmd += ["-H", f"{k}: {v}"]
-    if body is not None:
-        cmd += ["--data-binary", body]
-    out = subprocess.check_output(cmd, stderr=subprocess.STDOUT).decode("utf-8", errors="replace")
+        if any(c in k or c in v for c in ("\r", "\n")):
+            raise ValueError(f"Invalid newline in HTTP header {k!r}")
+        header_lines.append(f"{k}: {v}")
+    stdin_bytes = body.encode("utf-8") if body is not None else None
+    if stdin_bytes is not None:
+        cmd += ["-H", "Expect:", "--data-binary", "@-"]
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="skydive-hdr-", delete=True) as hdr_file:
+        if header_lines:
+            hdr_file.write("\n".join(header_lines) + "\n")
+            hdr_file.flush()
+            cmd += ["-H", f"@{hdr_file.name}"]
+        proc = subprocess.run(
+            cmd,
+            input=stdin_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"curl {method} {url} failed (exit {proc.returncode}): {err}")
+    out = proc.stdout.decode("utf-8", errors="replace")
     parts = out.split("\r\n\r\n")
     if parts[0].startswith("HTTP/1.1 200 Connection established"):
         hdr_block, resp_body = parts[1], "\r\n\r\n".join(parts[2:])
@@ -373,8 +401,8 @@ def curl_via_proxy(
     return status, hdrs, resp_body
 
 
-def fetch_primary_dot_id(token: str, acct_id: str, proxy_url: str) -> str | None:
-    status, _, body = curl_via_proxy(
+def fetch_primary_dot_id(token: str, acct_id: str, proxy_url: str | None) -> str | None:
+    status, _, body = curl_request(
         "GET",
         PRIMARY_DOT_URL,
         {
@@ -430,9 +458,12 @@ def handle_commands(ev: dict[str, Any], video_track: SyntheticDesktopTrack, send
 
 
 async def run_probe(args: argparse.Namespace) -> None:
-    install_socks5_ice_patch(args.proxy_host, args.proxy_port)
+    if args.no_proxy:
+        proxy_url = None
+    else:
+        install_socks5_ice_patch(args.proxy_host, args.proxy_port)
+        proxy_url = f"http://{args.proxy_host}:{args.proxy_port}"
     install_clean_h264_patch(bitrate=args.bitrate)
-    proxy_url = f"http://{args.proxy_host}:{args.proxy_port}"
     token, acct_id = fetch_credentials(args)
 
     dot_id = args.dot_id
@@ -573,7 +604,7 @@ async def run_probe(args: argparse.Namespace) -> None:
 
     t0 = time.monotonic()
     status, _, resp_body = await asyncio.to_thread(
-        curl_via_proxy,
+        curl_request,
         "POST",
         REALTIME_SD_URL,
         {
@@ -652,9 +683,10 @@ async def run_probe(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Probe Skydive WebRTC + SkydiveEvents/1 via an HTTP/SOCKS5 proxy.")
+    parser = argparse.ArgumentParser(description="Probe Skydive WebRTC + SkydiveEvents/1 (direct or via HTTP/SOCKS5 proxy).")
     parser.add_argument("--proxy-host", default=DEFAULT_PROXY_HOST)
     parser.add_argument("--proxy-port", type=int, default=DEFAULT_PROXY_PORT)
+    parser.add_argument("--no-proxy", action="store_true", help="Connect directly without an HTTP/SOCKS5 proxy")
     parser.add_argument("--token", help="ChatGPT OAuth access token (or SKYDIVE_TOKEN env)")
     parser.add_argument("--account-id", help="ChatGPT-Account-ID (or SKYDIVE_ACCOUNT_ID env)")
     parser.add_argument("--platform", default="windows", choices=["macos", "windows"])
